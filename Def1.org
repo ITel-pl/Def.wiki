@@ -1,15 +1,15 @@
-let TagName = 'NazwaTwojegoTaga';
+let TagName = "NazwaTwojegoTaga";
 let TaggedDevices = DeviceInfo
 | where Timestamp > ago(14d)
 | where DeviceManualTags has TagName or DeviceDynamicTags has TagName or RegistryDeviceTag has TagName
 | distinct DeviceId;
 let OpenSSLPaths = DeviceTvmSoftwareEvidenceBeta
-| where SoftwareName contains 'openssl'
+| where SoftwareName contains "openssl"
 | project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths;
 DeviceTvmSoftwareVulnerabilities
 | where DeviceId in (TaggedDevices)
-| where SoftwareName contains 'openssl'
+| where SoftwareName contains "openssl"
 | join kind=leftouter OpenSSLPaths on DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion
 | mv-expand DiskPath = DiskPaths to typeof(string)
-| project DeviceName, OSPlatform, SoftwareName, SoftwareVersion, CveId, VulnerabilitySeverityLevel, CvssScore, IsExploitAvailable, RecommendedSecurityUpdate, DiskPath
-| order by CvssScore desc, DeviceName asc
+| project DeviceName, OSPlatform, SoftwareName, SoftwareVersion, CveId, VulnerabilitySeverityLevel, RecommendedSecurityUpdate, DiskPath
+| order by DeviceName asc, CveId asc

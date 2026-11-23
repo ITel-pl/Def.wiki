@@ -1,11 +1,6 @@
 let TagName = "NazwaTwojegoTaga";
-let TaggedDevices = DeviceInfo
-| where Timestamp > ago(14d)
-| where DeviceManualTags has TagName or DeviceDynamicTags has TagName or RegistryDeviceTag has TagName
-| distinct DeviceId;
-let OpenSSLPaths = DeviceTvmSoftwareEvidenceBeta
-| where SoftwareName contains "openssl"
-| project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths;
+let TaggedDevices = DeviceInfo | where Timestamp > ago(14d) | where DeviceManualTags has TagName or DeviceDynamicTags has TagName or RegistryDeviceTag has TagName | distinct DeviceId;
+let OpenSSLPaths = DeviceTvmSoftwareEvidenceBeta | where SoftwareName contains "openssl" | project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths;
 DeviceTvmSoftwareVulnerabilities
 | where DeviceId in (TaggedDevices)
 | where SoftwareName contains "openssl"

@@ -1,0 +1,177 @@
+<#
+.SYNOPSIS
+  Shows which Conditional Access policies target (or exclude) specific users.
+Install-Module Microsoft.Graph -Scope CurrentUser
+.\Get-UserCAPolicies.ps1 -UserPrincipalName anna@contoso.com, piotr@contoso.com -OutputFolder .\CA-Review
+.DESCRIPTION
+  Pulls all CA policies via Microsoft Graph, resolves each user's transitive group
+  memberships + active directory roles, and matches them against every policy's
+  include/exclude user assignments. Outputs a per-user list and a side-by-side matrix.
+
+  Covers WHO a policy is assigned to. It does NOT evaluate signal conditions
+  (app, platform, location, device, risk) - those depend on the sign-in scenario.
+  Those are listed in the 'OtherConditions' column so you can review them.
+  For scenario-based evaluation use the Entra "What If" tool (or the beta
+  /identity/conditionalAccess/evaluate Graph endpoint).
+
+.EXAMPLE
+  .\Get-UserCAPolicies.ps1 -UserPrincipalName anna@contoso.com, piotr@contoso.com -OutputFolder .\CA-Review
+
+.NOTES
+  Required Graph scopes (read-only): Policy.Read.All, Directory.Read.All
+  Limitations: PIM-eligible (not activated) roles are not counted; nested role-assignable
+  group logic follows transitive membership; guest/external matching is approximate.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateCount(1, 20)][string[]]$UserPrincipalName,
+    [string]$OutputFolder = '.',
+    [switch]$IncludeDisabled
+)
+
+#Requires -Modules Microsoft.Graph.Authentication, Microsoft.Graph.Identity.SignIns, Microsoft.Graph.Users, Microsoft.Graph.Groups, Microsoft.Graph.Identity.DirectoryManagement
+
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder | Out-Null }
+
+Connect-MgGraph -Scopes 'Policy.Read.All', 'Directory.Read.All' -NoWelcome
+
+# ---------- lookups ----------
+$groupCache = @{}
+function Get-GroupName([string]$Id) {
+    if (-not $groupCache.ContainsKey($Id)) {
+        try { $groupCache[$Id] = (Get-MgGroup -GroupId $Id -Property DisplayName).DisplayName }
+        catch { $groupCache[$Id] = "$Id (unresolved)" }
+    }
+    $groupCache[$Id]
+}
+
+# CA policies reference role *template* IDs
+$roleNames = @{}
+Get-MgDirectoryRoleTemplate -All | ForEach-Object { $roleNames[$_.Id] = $_.DisplayName }
+
+# ---------- policies ----------
+$policies = Get-MgIdentityConditionalAccessPolicy -All | Sort-Object DisplayName
+if (-not $IncludeDisabled) { $policies = $policies | Where-Object State -ne 'disabled' }
+Write-Host "Loaded $($policies.Count) policies." -ForegroundColor Cyan
+
+# ---------- users ----------
+$users = foreach ($upn in $UserPrincipalName) {
+    $u = Get-MgUser -UserId $upn -Property Id, UserPrincipalName, DisplayName, Department, UserType
+    $memberOf = Get-MgUserTransitiveMemberOf -UserId $u.Id -All
+    [pscustomobject]@{
+        Id         = $u.Id
+        UPN        = $u.UserPrincipalName
+        Name       = $u.DisplayName
+        Department = $u.Department
+        UserType   = $u.UserType
+        GroupIds   = @($memberOf | Where-Object { $_.AdditionalProperties['@odata.type'] -eq '#microsoft.graph.group' } | ForEach-Object Id)
+        RoleIds    = @($memberOf | Where-Object { $_.AdditionalProperties['@odata.type'] -eq '#microsoft.graph.directoryRole' } |
+                        ForEach-Object { $_.AdditionalProperties['roleTemplateId'] })
+    }
+}
+
+# ---------- matching ----------
+function Get-UserScopeMatch($Policy, $User) {
+    $c = $Policy.Conditions.Users
+    $inc = [System.Collections.Generic.List[string]]::new()
+    $exc = [System.Collections.Generic.List[string]]::new()
+
+    if ($c.IncludeUsers -contains 'All')        { $inc.Add('All users') }
+    if ($c.IncludeUsers -contains $User.Id)     { $inc.Add('Directly included') }
+    foreach ($g in $c.IncludeGroups) { if ($User.GroupIds -contains $g) { $inc.Add("Group: $(Get-GroupName $g)") } }
+    foreach ($r in $c.IncludeRoles)  { if ($User.RoleIds  -contains $r) { $inc.Add("Role: $($roleNames[$r])") } }
+    if ($User.UserType -eq 'Guest' -and ($c.IncludeUsers -contains 'GuestsOrExternalUsers' -or $c.IncludeGuestsOrExternalUsers)) {
+        $inc.Add('Guest/external user rule')
+    }
+
+    if ($c.ExcludeUsers -contains $User.Id)     { $exc.Add('Directly excluded') }
+    foreach ($g in $c.ExcludeGroups) { if ($User.GroupIds -contains $g) { $exc.Add("Group: $(Get-GroupName $g)") } }
+    foreach ($r in $c.ExcludeRoles)  { if ($User.RoleIds  -contains $r) { $exc.Add("Role: $($roleNames[$r])") } }
+    if ($User.UserType -eq 'Guest' -and ($c.ExcludeUsers -contains 'GuestsOrExternalUsers' -or $c.ExcludeGuestsOrExternalUsers)) {
+        $exc.Add('Guest/external user rule')
+    }
+
+    $result = if ($inc.Count -eq 0) { 'NotTargeted' } elseif ($exc.Count -gt 0) { 'Excluded' } else { 'Applies' }
+    [pscustomobject]@{ Result = $result; IncludedVia = ($inc -join '; '); ExcludedVia = ($exc -join '; ') }
+}
+
+function Get-PolicySummary($Policy) {
+    $c  = $Policy.Conditions
+    $gc = $Policy.GrantControls
+    $sc = $Policy.SessionControls
+
+    $apps = if ($c.Applications.IncludeUserActions) { 'UserAction: ' + ($c.Applications.IncludeUserActions -join ',') }
+            else { ($c.Applications.IncludeApplications -join ',') }
+    $grant = if ($gc) {
+        $parts = @()
+        if ($gc.BuiltInControls)     { $parts += ($gc.BuiltInControls -join " $($gc.Operator) ") }
+        if ($gc.AuthenticationStrength.DisplayName) { $parts += "AuthStrength: $($gc.AuthenticationStrength.DisplayName)" }
+        if ($gc.TermsOfUse)          { $parts += 'TermsOfUse' }
+        $parts -join ' | '
+    } else { '' }
+    $session = @()
+    if ($sc.SignInFrequency.IsEnabled)            { $session += "SignInFrequency $($sc.SignInFrequency.Value) $($sc.SignInFrequency.Type)" }
+    if ($sc.PersistentBrowser.IsEnabled)          { $session += "PersistentBrowser: $($sc.PersistentBrowser.Mode)" }
+    if ($sc.CloudAppSecurity.IsEnabled)           { $session += "MDCA: $($sc.CloudAppSecurity.CloudAppSecurityType)" }
+    if ($sc.ApplicationEnforcedRestrictions.IsEnabled) { $session += 'AppEnforcedRestrictions' }
+
+    $other = @()
+    if ($c.ClientAppTypes)                  { $other += "Clients: $($c.ClientAppTypes -join ',')" }
+    if ($c.Platforms.IncludePlatforms)      { $other += "Platforms: $($c.Platforms.IncludePlatforms -join ',')" }
+    if ($c.Locations.IncludeLocations)      { $other += "LocInc: $($c.Locations.IncludeLocations -join ',')" }
+    if ($c.Locations.ExcludeLocations)      { $other += "LocExc: $($c.Locations.ExcludeLocations -join ',')" }
+    if ($c.UserRiskLevels)                  { $other += "UserRisk: $($c.UserRiskLevels -join ',')" }
+    if ($c.SignInRiskLevels)                { $other += "SignInRisk: $($c.SignInRiskLevels -join ',')" }
+    if ($c.Devices.DeviceFilter.Rule)       { $other += "DeviceFilter: $($c.Devices.DeviceFilter.Mode) $($c.Devices.DeviceFilter.Rule)" }
+
+    [pscustomobject]@{
+        TargetApps      = $apps
+        AppExclusions   = ($c.Applications.ExcludeApplications -join ',')
+        Grant           = $grant
+        Session         = ($session -join ' | ')
+        OtherConditions = ($other -join ' | ')
+    }
+}
+
+$rows   = [System.Collections.Generic.List[object]]::new()
+$matrix = foreach ($p in $policies) { [ordered]@{ Policy = $p.DisplayName; State = $p.State } }
+$matrixByPolicy = @{}
+$i = 0; foreach ($p in $policies) { $matrixByPolicy[$p.Id] = $matrix[$i]; $i++ }
+
+foreach ($u in $users) {
+    foreach ($p in $policies) {
+        $m = Get-UserScopeMatch $p $u
+        $matrixByPolicy[$p.Id][$u.UPN] = $m.Result
+        if ($m.Result -eq 'NotTargeted') { continue }
+        $s = Get-PolicySummary $p
+        $rows.Add([pscustomobject][ordered]@{
+            User            = $u.UPN
+            Department      = $u.Department
+            Policy          = $p.DisplayName
+            State           = $p.State
+            Result          = $m.Result
+            IncludedVia     = $m.IncludedVia
+            ExcludedVia     = $m.ExcludedVia
+            TargetApps      = $s.TargetApps
+            AppExclusions   = $s.AppExclusions
+            Grant           = $s.Grant
+            Session         = $s.Session
+            OtherConditions = $s.OtherConditions
+        })
+    }
+}
+
+# ---------- output ----------
+foreach ($u in $users) {
+    Write-Host "`n=== $($u.Name) <$($u.UPN)> | Dept: $($u.Department) | $($u.GroupIds.Count) groups, $($u.RoleIds.Count) active roles ===" -ForegroundColor Yellow
+    $rows | Where-Object User -eq $u.UPN |
+        Format-Table Policy, State, Result, IncludedVia, ExcludedVia, Grant -AutoSize -Wrap
+}
+
+$stamp  = Get-Date -Format 'yyyyMMdd-HHmm'
+$detail = Join-Path $OutputFolder "CA-detail-$stamp.csv"
+$mx     = Join-Path $OutputFolder "CA-matrix-$stamp.csv"
+$rows | Export-Csv $detail -NoTypeInformation -Encoding UTF8
+$matrixByPolicy.Values | ForEach-Object { [pscustomobject]$_ } | Export-Csv $mx -NoTypeInformation -Encoding UTF8
+Write-Host "`nDetail : $detail`nMatrix : $mx" -ForegroundColor Green

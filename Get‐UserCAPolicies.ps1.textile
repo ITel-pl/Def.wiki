@@ -1,8 +1,7 @@
-<#
+<pre><code><#
 .SYNOPSIS
   Shows which Conditional Access policies target (or exclude) specific users.
-Install-Module Microsoft.Graph -Scope CurrentUser
-.\Get-UserCAPolicies.ps1 -UserPrincipalName anna@contoso.com, piotr@contoso.com -OutputFolder .\CA-Review
+
 .DESCRIPTION
   Pulls all CA policies via Microsoft Graph, resolves each user's transitive group
   memberships + active directory roles, and matches them against every policy's
@@ -174,4 +173,4 @@ $detail = Join-Path $OutputFolder "CA-detail-$stamp.csv"
 $mx     = Join-Path $OutputFolder "CA-matrix-$stamp.csv"
 $rows | Export-Csv $detail -NoTypeInformation -Encoding UTF8
 $matrixByPolicy.Values | ForEach-Object { [pscustomobject]$_ } | Export-Csv $mx -NoTypeInformation -Encoding UTF8
-Write-Host "`nDetail : $detail`nMatrix : $mx" -ForegroundColor Green
+Write-Host "`nDetail : $detail`nMatrix : $mx" -ForegroundColor Green</code></pre>
